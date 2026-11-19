@@ -2,8 +2,8 @@
 use crate::{
     domain::{Course, Patch, Usage},
     error::{AppError, AppResult},
-    links::LinkChecker,
-    llm::{Chunk, ChunkStream, Llm},
+    links::{Embed, LinkChecker},
+    llm::{Chunk, ChunkStream, Llm, Provider},
     prompts::{COURSE_SYSTEM, TUTOR_SYSTEM},
     repo::CourseRepo,
 };
@@ -45,6 +45,10 @@ impl CourseService {
         Self { repo, llm, links }
     }
 
+    pub async fn providers(&self) -> Vec<Provider> {
+        self.llm.providers().await
+    }
+
     pub async fn list(&self) -> AppResult<Vec<Course>> {
         Ok(self.repo.list().await?)
     }
@@ -58,6 +62,13 @@ impl CourseService {
         course.apply(patch)?;
         self.repo.save(&course).await?;
         Ok(course)
+    }
+
+    /// Embeddability of one of the course's own links (never an arbitrary URL, so no open proxy).
+    pub async fn embed(&self, id: &str, phase: usize, resource: usize) -> AppResult<Embed> {
+        let course = self.get(id).await?;
+        let r = course.phases.get(phase).and_then(|p| p.resources.get(resource)).ok_or(AppError::NotFound("resource"))?;
+        Ok(self.links.embed(r.url.clone()).await)
     }
 
     pub async fn delete(&self, id: &str) -> AppResult<()> {

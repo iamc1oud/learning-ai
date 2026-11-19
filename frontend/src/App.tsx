@@ -1,16 +1,18 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import Markdown from 'react-markdown'
+import remarkGfm from 'remark-gfm'
 import { toast } from 'sonner'
 import {
   ArrowUp, BookOpen, Braces, ChevronDown, ChevronRight, CircleCheck, CirclePlay, CircleX, CodeXml, ExternalLink, FileText,
-  Flag, GraduationCap, Link2, LoaderCircle, Menu, MessageSquareText, Newspaper, NotebookPen, Plus, Sparkles, Square,
+  Flag, GraduationCap, X, Globe, Minimize2, Columns3, Link2, LoaderCircle, Menu, MessageSquareText, Newspaper, NotebookPen, Plus, Sparkles, Square,
   Target, Trash2, TriangleAlert,
-  Palette, Coins,
+  Palette, Coins, Ellipsis, PanelLeftClose, PanelLeftOpen,
 } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Checkbox } from '@/components/ui/checkbox'
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible'
 import { Progress } from '@/components/ui/progress'
 import { ScrollArea } from '@/components/ui/scroll-area'
@@ -29,7 +31,7 @@ type Course = { _id: string; prompt: string; model: string; title: string; summa
 type Patch = { phase?: number; resource?: number; done?: boolean; note?: string }
 type Focus = { phase?: number; resource?: number; label: string }
 
-const MODELS = ['anthropic:claude-sonnet-5-5', 'anthropic:claude-opus-5-5', 'openai:gpt-5.2', 'ollama:llama3.2']
+type Provider = { id: string; label: string; available: boolean; hint: string | null; models: string[] }
 const EXAMPLES = [
   "I'm new to LLM inference engines. 16 weeks, 8h/week. Papers, GitHub code, build projects in Rust.",
   'Learn distributed systems from scratch in 10 weeks, 6h/week, with hands-on labs.',
@@ -128,19 +130,23 @@ const fmt = (n: number) => n.toLocaleString()
 
 /** Model + token spend for the generation that produced this course. */
 function UsageLine({ c }: { c: Course }) {
-  const u = c.usage
-  const items: [string, string][] = [['Model', c.model]]
+  return <UsageBadges model={c.model} u={c.usage} secs={c.gen_secs} missing="Token usage not tracked for this course" />
+}
+
+/** Model + token badges; shared by the course header and each tutor reply. */
+function UsageBadges({ model, u, secs, missing }: { model: string; u?: Usage | null; secs?: number; missing?: string }) {
+  const items: [string, string][] = [['Model', model]]
   if (u) items.push(['Input', fmt(u.input)], ['Output', fmt(u.output)], ['Thinking', fmt(u.thinking)])
   if (u?.cached) items.push(['Cached', fmt(u.cached)])
   if (u) items.push(['Total', fmt(u.input + u.output)])
-  if (c.gen_secs) items.push(['Time', `${c.gen_secs.toFixed(1)}s`])
+  if (secs) items.push(['Time', `${secs.toFixed(1)}s`])
   return (
     <div className="flex flex-wrap items-center gap-1.5 text-xs" aria-label="Generation usage">
       <Coins className="size-3.5 text-muted-foreground" />
       {items.map(([k, v]) => (
         <Badge key={k} variant="outline" className="font-normal"><span className="text-muted-foreground">{k}</span><span className="font-mono">{v}</span></Badge>
       ))}
-      {!u && <span className="text-muted-foreground">Token usage not tracked for this course</span>}
+      {!u && missing && <span className="text-muted-foreground">{missing}</span>}
     </div>
   )
 }
@@ -242,9 +248,55 @@ function LiveCard({ gen, elapsed, onRetry }: { gen: Gen; elapsed: number; onRetr
 }
 
 /** Vela-style prompt box: Enter sends, Shift+Enter newline; Stop while running. */
-function Composer({ value, onChange, onSend, onStop, running, model, setModel, placeholder }: {
+/** Model picker: one collapsible section per provider, models listed by the backend (Ollama read live). */
+function ModelPicker({ providers, model, setModel }: { providers: Provider[]; model: string; setModel: (m: string) => void }) {
+  const [open, setOpen] = useState(false)
+  const ref = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if (!open) return
+    const close = (e: MouseEvent) => { if (!ref.current?.contains(e.target as Node)) setOpen(false) }
+    const esc = (e: KeyboardEvent) => { if (e.key === 'Escape') setOpen(false) }
+    document.addEventListener('mousedown', close); document.addEventListener('keydown', esc)
+    return () => { document.removeEventListener('mousedown', close); document.removeEventListener('keydown', esc) }
+  }, [open])
+  const [prov, name] = [model.slice(0, model.indexOf(':')), model.slice(model.indexOf(':') + 1)]
+  return (
+    <div ref={ref} className="relative">
+      <Button variant="ghost" size="sm" className="text-muted-foreground" onClick={() => setOpen(o => !o)} aria-expanded={open} aria-label="Choose model">
+        <span className="text-xs opacity-70">{providers.find(p => p.id === prov)?.label.replace(' (local)', '') ?? prov}</span>{name || 'Choose model'}<ChevronDown className={cn('transition-transform', open && 'rotate-180')} />
+      </Button>
+      {open && (
+        <div role="dialog" aria-label="Models" className="absolute bottom-full left-0 z-50 mb-2 max-h-[min(24rem,60vh)] w-72 overflow-y-auto rounded-xl border bg-popover p-1.5 text-popover-foreground shadow-xl">
+          {providers.length === 0 && <p className="p-3 text-sm text-muted-foreground">Loading models…</p>}
+          {providers.map(p => (
+            <Collapsible key={p.id} defaultOpen={p.id === prov || (p.available && !providers.some(q => q.id === prov))}>
+              <CollapsibleTrigger className="group flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-sm font-medium hover:bg-muted">
+                <ChevronRight className="size-4 transition-transform group-data-[panel-open]:rotate-90" />
+                {p.label}
+                <span className={cn('ml-auto size-2 rounded-full', p.available ? 'bg-emerald-500' : 'bg-muted-foreground/40')} />
+                <span className="text-xs text-muted-foreground">{p.models.length}</span>
+              </CollapsibleTrigger>
+              <CollapsibleContent className="pb-1 pl-6">
+                {p.hint && <p className="px-2 py-1 text-xs text-muted-foreground">{p.hint}</p>}
+                {p.models.map(m => (
+                  <button key={m} disabled={!p.available} onClick={() => { setModel(m); setOpen(false) }}
+                    className={cn('flex w-full items-center rounded-md px-2 py-1 text-left text-sm hover:bg-muted disabled:pointer-events-none disabled:opacity-50', m === model && 'bg-accent text-accent-foreground')}>
+                    {m.slice(m.indexOf(':') + 1)}
+                    {m === model && <CircleCheck className="ml-auto size-3.5" />}
+                  </button>
+                ))}
+              </CollapsibleContent>
+            </Collapsible>
+          ))}
+        </div>
+      )}
+    </div>
+  )
+}
+
+function Composer({ value, onChange, onSend, onStop, running, model, setModel, providers, placeholder }: {
   value: string; onChange: (v: string) => void; onSend: () => void; onStop: () => void; running: boolean
-  model: string; setModel: (m: string) => void; placeholder: string
+  model: string; setModel: (m: string) => void; providers: Provider[]; placeholder: string
 }) {
   return (
     <div className="rounded-2xl border bg-card p-2 shadow-sm transition-shadow focus-within:ring-2 focus-within:ring-ring/30">
@@ -252,10 +304,7 @@ function Composer({ value, onChange, onSend, onStop, running, model, setModel, p
         className="min-h-12 resize-none border-0 bg-transparent shadow-none focus-visible:ring-0 dark:bg-transparent"
         onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey && value.trim() && !running) { e.preventDefault(); onSend() } }} />
       <div className="flex items-center gap-2 px-1">
-        <Select value={model} onValueChange={v => v && setModel(v as string)}>
-          <SelectTrigger size="sm" className="border-0 bg-transparent text-muted-foreground shadow-none dark:bg-transparent"><SelectValue /></SelectTrigger>
-          <SelectContent>{MODELS.map(m => <SelectItem key={m} value={m}>{m}</SelectItem>)}</SelectContent>
-        </Select>
+        <ModelPicker providers={providers} model={model} setModel={setModel} />
         {running
           ? <Button size="icon-sm" className="ml-auto rounded-full" onClick={onStop} aria-label="Stop"><Square className="fill-current" /></Button>
           : <Button size="icon-sm" className="ml-auto rounded-full" onClick={onSend} disabled={!value.trim()} aria-label="Send"><ArrowUp /></Button>}
@@ -268,17 +317,171 @@ const count = (rs: Resource[]) => [rs.filter(r => r.done).length, rs.length] as 
 const pct = ([done, total]: readonly [number, number]) => (total ? Math.round((done / total) * 100) : 0)
 const courseCount = (c: Course) => count(c.phases.flatMap(p => p.resources))
 
-/** Textarea that saves on blur, so typing doesn't hit the API per keystroke. */
+/** Markdown note with GitHub-style Preview/Code tabs. Code saves on blur, so typing doesn't hit the API per keystroke. */
 function NoteField({ value, onSave, rows = 3, placeholder }: { value: string; onSave: (v: string) => void; rows?: number; placeholder: string }) {
   const [v, setV] = useState(value)
+  const [code, setCode] = useState(false)
   useEffect(() => { setV(value) }, [value])
+  const save = () => { if (v !== value) onSave(v) }
+  const tab = (on: boolean, label: string, go: () => void) => (
+    <button type="button" onClick={go} aria-pressed={on}
+      className={cn('rounded-md px-2.5 py-1 text-xs font-medium transition-colors', on ? 'bg-background text-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground')}>{label}</button>
+  )
   return (
-    <Textarea rows={rows} value={v} placeholder={placeholder} className="resize-y"
-      onChange={e => setV(e.target.value)} onBlur={() => v !== value && onSave(v)} />
+    <div className="overflow-hidden rounded-lg border bg-background">
+      <div className="flex items-center gap-1 border-b bg-muted/40 p-1">
+        {tab(!code, 'Preview', () => { save(); setCode(false) })}
+        {tab(code, 'Code', () => setCode(true))}
+        <span className="ml-auto pr-2 text-[11px] text-muted-foreground">Markdown</span>
+      </div>
+      {code
+        ? <Textarea autoFocus rows={rows} value={v} placeholder={placeholder} className="resize-y rounded-none border-0 font-mono text-[13px] shadow-none focus-visible:ring-0"
+            onChange={e => setV(e.target.value)} onBlur={save} />
+        : v.trim()
+          ? <div className="prose prose-sm max-w-none prose-code:before:content-none prose-code:after:content-none px-3 py-2 dark:prose-invert" style={{ minHeight: `${rows * 1.5 + 1}rem` }}><Markdown remarkPlugins={[remarkGfm]}>{v}</Markdown></div>
+          : <button type="button" onClick={() => setCode(true)} className="block w-full px-3 py-2 text-left text-sm text-muted-foreground hover:bg-muted/30" style={{ minHeight: `${rows * 1.5 + 1}rem` }}>{placeholder}</button>}
+    </div>
   )
 }
 
-function ResourceRow({ r, onToggle, onNote, onAsk }: { r: Resource; onToggle: (d: boolean) => void; onNote: (n: string) => void; onAsk: () => void }) {
+type Viewing = { courseId: string; phase: number; resource: number; title: string; url: string }
+const tabKey = (v: Viewing) => `${v.courseId}-${v.phase}-${v.resource}`
+const hostOf = (u: string) => { try { return new URL(u).host } catch { return u } }
+
+/** One framed page. Asks the backend whether the site allows framing (and the URL to frame) before showing it. */
+function Pane({ v }: { v: Viewing }) {
+  const [embed, setEmbed] = useState<{ url: string; ok: boolean; pdf?: boolean } | null>(null)
+  useEffect(() => {
+    setEmbed(null)
+    api(`/courses/${v.courseId}/embed?phase=${v.phase}&resource=${v.resource}`)
+      .then(e => setEmbed(e as { url: string; ok: boolean; pdf?: boolean })).catch(() => setEmbed({ url: v.url, ok: false }))
+  }, [v.courseId, v.phase, v.resource, v.url])
+  return (
+    <div className="relative flex-1 bg-muted/30">
+      {!embed && <div className="absolute inset-0 grid place-items-center"><LoaderCircle className="size-5 animate-spin text-muted-foreground" /></div>}
+      {embed?.ok && <iframe src={embed.url} title={v.title} className="size-full bg-white"
+        sandbox={embed.pdf ? undefined : "allow-scripts allow-same-origin allow-popups allow-forms allow-presentation"}
+        allow="fullscreen; picture-in-picture; encrypted-media" referrerPolicy="no-referrer" />}
+      {embed && !embed.ok && (
+        <div className="absolute inset-0 grid place-items-center p-6 text-center">
+          <div className="max-w-sm space-y-3">
+            <p className="font-medium">{hostOf(v.url)} doesn’t allow being shown inside other sites.</p>
+            <Button nativeButton={false} render={<a href={v.url} target="_blank" rel="noreferrer" />}><ExternalLink />Open in new tab</Button>
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}
+
+const MAX_COLS = 3
+
+function WebViewer({ tabs, active, setActive, onCloseTab, onCloseAll, opened }: {
+  tabs: Viewing[]; active: string; setActive: (k: string) => void; onCloseTab: (k: string) => void; onCloseAll: () => void; opened: number
+}) {
+  const [min, setMin] = useState(false)
+  const [split, setSplit] = useState(false)
+  const panel = useRef<HTMLDivElement>(null)
+  const tray = useRef<HTMLDivElement>(null)
+  useEffect(() => { setMin(false) }, [opened])
+  useEffect(() => {
+    if (min) return
+    const outside = (e: MouseEvent) => {
+      const t = e.target as Node
+      if (!panel.current?.contains(t) && !tray.current?.contains(t)) setMin(true)
+    }
+    const esc = (e: KeyboardEvent) => { if (e.key === 'Escape') setMin(true) }
+    document.addEventListener('mousedown', outside); document.addEventListener('keydown', esc)
+    return () => { document.removeEventListener('mousedown', outside); document.removeEventListener('keydown', esc) }
+  }, [min])
+  const cur = tabs.find(t => tabKey(t) === active) ?? tabs[0]
+  const columns = split && tabs.length > 1
+  // Research mode shows at most MAX_COLS pages. Picking a hidden tab swaps it into the focused column.
+  const [cols, setCols] = useState<string[]>([])
+  const focused = useRef(active)
+  useEffect(() => {
+    setCols(c => {
+      if (c.includes(active)) return c
+      if (c.length < MAX_COLS) return [...c, active]
+      const n = [...c]; n[Math.max(0, n.indexOf(focused.current))] = active; return n
+    })
+    focused.current = active
+  }, [active])
+  const keys = tabs.map(tabKey)
+  const shown = [...new Set([...cols.filter(k => keys.includes(k)), ...keys])].slice(0, MAX_COLS)
+  const hidden = tabs.length - shown.length
+  const closeBtn = (k: string, title: string) => (
+    <span role="button" tabIndex={0} aria-label={`Close ${title}`} onClick={e => { e.stopPropagation(); onCloseTab(k) }}
+      onKeyDown={e => { if (e.key === 'Enter') { e.stopPropagation(); onCloseTab(k) } }}
+      className="grid size-5 shrink-0 place-items-center rounded opacity-60 hover:bg-muted-foreground/15 hover:opacity-100"><X className="size-3" /></span>
+  )
+  return (<>
+    {min && (
+      <div ref={tray} role="toolbar" aria-label="Minimized pages"
+        className="fixed bottom-4 left-1/2 z-40 flex max-w-[calc(100vw-2rem)] -translate-x-1/2 items-center gap-1 overflow-x-auto rounded-full border bg-popover p-1 shadow-xl animate-in fade-in-0 slide-in-from-bottom-4">
+        {tabs.map(t => (
+          <div key={tabKey(t)} className="flex max-w-56 shrink-0 items-center rounded-full pr-1 hover:bg-muted">
+            <button onClick={() => { setActive(tabKey(t)); setMin(false) }} aria-label={`Restore ${t.title}`} className="flex min-w-0 items-center gap-2 py-1.5 pl-3 text-sm">
+              <Globe className="size-4 shrink-0 text-muted-foreground" /><span className="truncate font-medium">{t.title}</span>
+            </button>
+            {closeBtn(tabKey(t), t.title)}
+          </div>
+        ))}
+        {tabs.length > 1 && <Button variant="ghost" size="sm" className="shrink-0 rounded-full text-muted-foreground" onClick={onCloseAll}>Close all</Button>}
+      </div>
+    )}
+    <div ref={panel} role="dialog" aria-label="Viewer" aria-hidden={min}
+      className={cn('fixed inset-3 z-40 mx-auto flex flex-col overflow-hidden rounded-2xl border bg-background shadow-2xl transition-[opacity,transform,translate,width] duration-200 md:inset-y-6',
+        columns ? 'md:w-[calc(100vw-3rem)]' : 'md:w-[70vw]',
+        min ? 'pointer-events-none invisible translate-y-8 scale-95 opacity-0' : 'animate-in fade-in-0 zoom-in-95')}>
+      <div className="flex items-center gap-1 border-b px-2 py-1.5">
+        <div role="tablist" className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
+          {tabs.map(t => {
+            const k = tabKey(t), on = columns ? shown.includes(k) : k === tabKey(cur)
+            return (
+              <div key={k} role="tab" aria-selected={on} tabIndex={0} onClick={() => setActive(k)}
+                onKeyDown={e => { if (e.key === 'Enter') setActive(k) }}
+                title={columns && !on ? 'Swap into the focused column' : undefined}
+                className={cn('flex max-w-56 shrink-0 cursor-pointer items-center gap-1.5 rounded-lg py-1 pr-1 pl-2.5 text-sm hover:bg-muted',
+                  on && 'bg-muted font-medium', columns && !on && 'text-muted-foreground', columns && k === active && 'ring-1 ring-primary/50')}>
+                <Globe className="size-3.5 shrink-0 text-muted-foreground" /><span className="truncate">{t.title}</span>
+                {closeBtn(k, t.title)}
+              </div>
+            )
+          })}
+        </div>
+        {tabs.length > 1 && (
+          <Button variant={split ? 'secondary' : 'ghost'} size="sm" onClick={() => setSplit(s => !s)} aria-pressed={split}>
+            <Columns3 />Research mode{columns && hidden > 0 && <span className="text-muted-foreground">· {hidden} hidden</span>}
+          </Button>
+        )}
+        {!columns && <Button nativeButton={false} variant="ghost" size="sm" render={<a href={cur.url} target="_blank" rel="noreferrer" />}><ExternalLink />Open in new tab</Button>}
+        <Button variant="ghost" size="icon-sm" onClick={() => setMin(true)} aria-label="Minimize viewer"><Minimize2 /></Button>
+        <Button variant="ghost" size="icon-sm" onClick={onCloseAll} aria-label="Close viewer"><X /></Button>
+      </div>
+      <div className={cn('flex min-h-0 flex-1', columns && 'divide-x overflow-x-auto')}>
+        {tabs.map(t => {
+          const k = tabKey(t), slot = shown.indexOf(k)
+          return (
+            <div key={k} style={{ order: slot }} onMouseDown={() => columns && setActive(k)}
+              className={cn('flex min-w-0 flex-col', columns ? (slot < 0 ? 'hidden' : 'min-w-80 flex-1') : k === tabKey(cur) ? 'flex-1' : 'hidden')}>
+              {columns && (
+                <div className={cn('flex items-center gap-1.5 border-b border-t-2 border-t-transparent px-3 py-1.5 text-xs', k === active && 'border-t-primary bg-muted/50')}>
+                  <span className="truncate font-medium">{t.title}</span><span className="truncate text-muted-foreground">{hostOf(t.url)}</span>
+                  <a href={t.url} target="_blank" rel="noreferrer" aria-label={`Open ${t.title} in new tab`} className="ml-auto rounded p-1 opacity-60 hover:bg-muted hover:opacity-100"><ExternalLink className="size-3.5" /></a>
+                  {closeBtn(k, t.title)}
+                </div>
+              )}
+              <Pane v={t} />
+            </div>
+          )
+        })}
+      </div>
+    </div>
+  </>)
+}
+
+function ResourceRow({ r, onToggle, onNote, onAsk, onOpen }: { r: Resource; onToggle: (d: boolean) => void; onNote: (n: string) => void; onAsk: () => void; onOpen: () => void }) {
   const [open, setOpen] = useState(false)
   const Icon = KIND_ICON[r.kind] ?? Link2
   return (
@@ -288,6 +491,7 @@ function ResourceRow({ r, onToggle, onNote, onAsk }: { r: Resource; onToggle: (d
         <Icon className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
         <div className="min-w-0 flex-1">
           <a href={r.url} target="_blank" rel="noreferrer"
+            onClick={e => { if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return; e.preventDefault(); onOpen() }}
             className={cn('inline-flex items-center gap-1 font-medium hover:underline', r.done && 'text-muted-foreground line-through')}>
             {r.title}<ExternalLink className="size-3 opacity-50" />
           </a>
@@ -308,7 +512,7 @@ function ResourceRow({ r, onToggle, onNote, onAsk }: { r: Resource; onToggle: (d
   )
 }
 
-function PhaseCard({ p, i, patch, ask, jump }: { p: Phase; i: number; patch: (x: Patch) => void; ask: (f: Focus) => void; jump?: Jump }) {
+function PhaseCard({ p, i, patch, ask, view, jump }: { p: Phase; i: number; patch: (x: Patch) => void; ask: (f: Focus) => void; view: (i: number, j: number, r: Resource) => void; jump?: Jump }) {
   const c = count(p.resources)
   const [open, setOpen] = useState(c[0] < c[1])
   useEffect(() => { if (jump?.i === i) setOpen(true) }, [jump, i])
@@ -341,7 +545,8 @@ function PhaseCard({ p, i, patch, ask, jump }: { p: Phase; i: number; patch: (x:
                 <ResourceRow key={j} r={r}
                   onToggle={done => patch({ phase: i, resource: j, done })}
                   onNote={note => patch({ phase: i, resource: j, note })}
-                  onAsk={() => ask({ phase: i, resource: j, label: r.title })} />
+                  onAsk={() => ask({ phase: i, resource: j, label: r.title })}
+                  onOpen={() => view(i, j, r)} />
               ))}
             </div>
             <NoteField value={p.note} onSave={note => patch({ phase: i, note })} placeholder="Phase notes, proof results…" />
@@ -353,12 +558,21 @@ function PhaseCard({ p, i, patch, ask, jump }: { p: Phase; i: number; patch: (x:
   )
 }
 
-type Msg = { role: 'user' | 'ai'; text: string; status?: string }
+type Msg = { role: 'user' | 'ai'; text: string; status?: string; model?: string; usage?: Usage; secs?: number }
 
 export default function App() {
   const [courses, setCourses] = useState<Course[] | null>(null)
   const [current, setCurrent] = useState<Course | null>(null)
-  const [model, setModel] = useState(MODELS[0])
+  const [model, setModelState] = useState(() => { try { return localStorage.getItem('model') ?? '' } catch { return '' } })
+  const setModel = (m: string) => { setModelState(m); try { localStorage.setItem('model', m) } catch { /* private mode */ } }
+  const [providers, setProviders] = useState<Provider[]>([])
+  useEffect(() => {
+    fetch('/api/models').then(r => r.json()).then((ps: Provider[]) => {
+      setProviders(ps)
+      const ok = ps.filter(p => p.available).flatMap(p => p.models)
+      setModelState(m => (ok.includes(m) ? m : ok[0] ?? m))
+    }).catch(() => toast.error('Could not load models'))
+  }, [])
   const [navOpen, setNavOpen] = useState(false)
   const [tutorOpen, setTutorOpen] = useState(false)
   const [prompt, setPrompt] = useState('')
@@ -422,11 +636,26 @@ export default function App() {
     } catch (e) { toast.error('Save failed', { description: String(e) }) }
   }
 
+  const [sideCollapsed, setSideCollapsed] = useState(() => { try { return localStorage.getItem('sidebar') === 'collapsed' } catch { return false } })
+  const toggleSide = (v: boolean) => { setSideCollapsed(v); try { localStorage.setItem('sidebar', v ? 'collapsed' : 'open') } catch { /* private mode */ } }
+
   const remove = async (c: Course) => {
     if (!confirm(`Delete "${c.title}"? This can't be undone.`)) return
-    await api(`/courses/${c._id}`, 'DELETE')
-    setCourses(cs => cs?.filter(x => x._id !== c._id) ?? null); setCurrent(null)
+    try { await api(`/courses/${c._id}`, 'DELETE') } catch (e) { return toast.error('Delete failed', { description: String(e) }) }
+    setCourses(cs => cs?.filter(x => x._id !== c._id) ?? null); setCurrent(cur => (cur?._id === c._id ? null : cur))
+    toast.success('Course deleted')
   }
+
+  // Open links stay across course switches so research can span courses.
+  const [tabs, setTabs] = useState<Viewing[]>([])
+  const [activeTab, setActiveTab] = useState('')
+  const [opened, setOpened] = useState(0)
+  const openTab = (v: Viewing) => {
+    setTabs(ts => (ts.some(t => tabKey(t) === tabKey(v)) ? ts : [...ts, v]))
+    setActiveTab(tabKey(v)); setOpened(n => n + 1)
+  }
+  const closeTab = useCallback((k: string) => setTabs(ts => ts.filter(t => tabKey(t) !== k)), [])
+  const closeAllTabs = useCallback(() => setTabs([]), [])
 
   const openTutor = (f: Focus | null) => {
     if (f?.label !== focus?.label) setChat([])
@@ -438,14 +667,16 @@ export default function App() {
     const ac = new AbortController(); abort.current = ac
     const q = question
     setQuestion('')
-    setChat(m => [...m, { role: 'user', text: q }, { role: 'ai', text: '', status: 'Thinking' }])
+    const t0 = performance.now()
+    setChat(m => [...m, { role: 'user', text: q }, { role: 'ai', text: '', status: 'Thinking', model }])
     const up = (f: (m: Msg) => Msg) => setChat(ms => [...ms.slice(0, -1), f(ms[ms.length - 1])])
     try {
       await stream(`/courses/${current._id}/ask`, { model, question: q, phase: focus?.phase, resource: focus?.resource }, e => {
         if (e.type === 'text') up(m => ({ ...m, text: m.text + e.text, status: 'Writing' }))
         else if (e.type === 'reasoning') up(m => ({ ...m, status: 'Reasoning' }))
         else if (e.type === 'error') up(m => ({ ...m, text: `${m.text}\n\n> ⚠️ ${e.text}`, status: undefined }))
-        else if (e.type === 'done') up(m => ({ ...m, status: undefined }))
+        else if (e.type === 'usage') up(m => ({ ...m, usage: e.usage }))
+        else if (e.type === 'done') up(m => ({ ...m, status: undefined, secs: (performance.now() - t0) / 1000 }))
       }, ac.signal)
     } catch (e) {
       up(m => ({ ...m, text: `${m.text}\n\n> ${isAbort(e) ? 'Stopped' : `⚠️ ${e}`}`, status: undefined }))
@@ -462,7 +693,10 @@ export default function App() {
 
   const sidebar = (
     <div className="flex h-full flex-col gap-4 p-4">
-      <div className="flex items-center gap-2 px-1 font-semibold"><GraduationCap className="size-5" />Course Builder</div>
+      <div className="flex items-center gap-2 px-1 font-semibold">
+        <GraduationCap className="size-5" />Course Builder
+        <Button variant="ghost" size="icon-sm" className="ml-auto hidden text-muted-foreground md:inline-flex" onClick={() => toggleSide(true)} aria-label="Collapse sidebar"><PanelLeftClose /></Button>
+      </div>
       <Button onClick={goHome} disabled={generating}><Plus />New course</Button>
       <div className="px-1 text-xs font-medium uppercase tracking-wide text-muted-foreground">Your courses</div>
       <ScrollArea className="-mx-2 min-h-0 flex-1">
@@ -472,12 +706,21 @@ export default function App() {
           {courses?.map(c => {
             const p = pct(courseCount(c))
             return (
-              <button key={c._id} onClick={() => select(c)}
-                className={cn('w-full rounded-lg px-3 py-2 text-left text-sm transition-colors hover:bg-muted',
-                  current?._id === c._id && 'bg-muted font-medium')}>
-                <div className="line-clamp-2">{c.title}</div>
-                <div className="mt-1.5 flex items-center gap-2"><Progress value={p} className="h-1 flex-1" /><span className="text-xs text-muted-foreground">{p}%</span></div>
-              </button>
+              <div key={c._id} className={cn('group relative rounded-lg transition-colors hover:bg-muted has-data-popup-open:bg-muted', current?._id === c._id && 'bg-muted font-medium')}>
+                <button onClick={() => select(c)} className="w-full px-3 py-2 pr-9 text-left text-sm">
+                  <div className="line-clamp-2">{c.title}</div>
+                  <div className="mt-1.5 flex items-center gap-2"><Progress value={p} className="h-1 flex-1" /><span className="text-xs text-muted-foreground">{p}%</span></div>
+                </button>
+                <DropdownMenu>
+                  <DropdownMenuTrigger render={<Button variant="ghost" size="icon-xs" aria-label={`Actions for ${c.title}`}
+                    className="absolute top-1.5 right-1.5 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 data-popup-open:opacity-100" />}>
+                    <Ellipsis />
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align="start" side="right">
+                    <DropdownMenuItem variant="destructive" onClick={() => remove(c)}><Trash2 />Delete</DropdownMenuItem>
+                  </DropdownMenuContent>
+                </DropdownMenu>
+              </div>
             )
           })}
         </div>
@@ -490,7 +733,14 @@ export default function App() {
 
   return (
     <div className="flex min-h-svh bg-background text-foreground">
-      <aside className="sticky top-0 hidden h-svh w-72 shrink-0 border-r bg-sidebar md:block">{sidebar}</aside>
+      <aside className={cn('sticky top-0 hidden h-svh shrink-0 overflow-hidden border-r bg-sidebar transition-[width] duration-200 md:block', sideCollapsed ? 'w-14' : 'w-72')}>
+        {sideCollapsed ? (
+          <div className="flex h-full flex-col items-center gap-2 py-4">
+            <Button variant="ghost" size="icon-sm" onClick={() => toggleSide(false)} aria-label="Expand sidebar"><PanelLeftOpen /></Button>
+            <Button size="icon-sm" onClick={goHome} disabled={generating} aria-label="New course"><Plus /></Button>
+          </div>
+        ) : <div className="h-full w-72">{sidebar}</div>}
+      </aside>
       <Sheet open={navOpen} onOpenChange={setNavOpen}>
         <SheetContent side="left" className="w-72 p-0">
           <SheetHeader className="sr-only"><SheetTitle>Courses</SheetTitle></SheetHeader>
@@ -512,7 +762,7 @@ export default function App() {
               <LiveCard gen={gen} elapsed={elapsed} onRetry={() => create(gen.prompt)} />
               <div className="sticky bottom-4 mt-auto">
                 <Composer value={prompt} onChange={setPrompt} onSend={() => create()} onStop={stop} running={generating}
-                  model={model} setModel={setModel} placeholder={generating ? 'Generating your course…' : 'Describe another course…'} />
+                  model={model} setModel={setModel} providers={providers} placeholder={generating ? 'Generating your course…' : 'Describe another course…'} />
               </div>
             </div>
           ) : !current || !cc ? (
@@ -521,7 +771,7 @@ export default function App() {
                 <GraduationCap className="size-8" />What do you want to learn?
               </h1>
               <Composer value={prompt} onChange={setPrompt} onSend={() => create()} onStop={stop} running={false}
-                model={model} setModel={setModel} placeholder={EXAMPLES[0]} />
+                model={model} setModel={setModel} providers={providers} placeholder={EXAMPLES[0]} />
               <div className="flex flex-wrap justify-center gap-2">
                 {EXAMPLES.map(ex => (
                   <Button key={ex} variant="outline" size="sm" className="h-auto max-w-full rounded-full py-1.5 font-normal text-muted-foreground" onClick={() => setPrompt(ex)}>
@@ -566,7 +816,7 @@ export default function App() {
                   <Button variant="outline" size="sm" onClick={() => openTutor(null)}><MessageSquareText />Ask tutor</Button>
                 </div>
                 <TabsContent value="plan" className="mt-4 space-y-4">
-                  {current.phases.map((p, i) => <PhaseCard key={`${current._id}-${i}`} p={p} i={i} patch={patch} ask={openTutor} jump={jump} />)}
+                  {current.phases.map((p, i) => <PhaseCard key={`${current._id}-${i}`} p={p} i={i} patch={patch} ask={openTutor} view={(i, j, r) => openTab({ courseId: current._id, phase: i, resource: j, title: r.title, url: r.url })} jump={jump} />)}
                 </TabsContent>
                 <TabsContent value="notes" className="mt-4 space-y-3">
                   <NoteField value={current.notes} onSave={note => patch({ note })} rows={16} placeholder="Course-wide notes, weekly reviews… (markdown)" />
@@ -583,8 +833,10 @@ export default function App() {
         </div>
       </main>
 
+      {tabs.length > 0 && <WebViewer tabs={tabs} active={activeTab} setActive={setActiveTab} onCloseTab={closeTab} onCloseAll={closeAllTabs} opened={opened} />}
+
       <Sheet open={tutorOpen} onOpenChange={setTutorOpen}>
-        <SheetContent side="right" className="flex w-full flex-col gap-0 sm:max-w-lg">
+        <SheetContent side="right" className="flex flex-col gap-0 overflow-hidden rounded-2xl border shadow-2xl data-[side=right]:inset-y-3 data-[side=right]:right-3 data-[side=right]:h-auto data-[side=right]:w-[calc(100%-1.5rem)] data-[side=right]:sm:max-w-lg">
           <SheetHeader>
             <SheetTitle>Tutor</SheetTitle>
             <SheetDescription>Context: {focus?.label ?? 'whole course'} · uses your notes</SheetDescription>
@@ -596,11 +848,14 @@ export default function App() {
                 <div key={k} className="ml-auto w-fit max-w-[85%] rounded-2xl bg-muted px-3.5 py-2 text-sm">{m.text}</div>
               ) : (
                 <div key={k} className="space-y-2">
-                  {m.text && <div className="prose prose-sm max-w-none dark:prose-invert"><Markdown>{m.text}</Markdown></div>}
+                  {m.text && <div className="prose prose-sm max-w-none prose-code:before:content-none prose-code:after:content-none dark:prose-invert"><Markdown>{m.text}</Markdown></div>}
                   {m.status ? (
                     <div className="flex items-center gap-2 text-xs text-muted-foreground"><LoaderCircle className="size-3.5 animate-spin text-sky-500" /><span className="animate-pulse">{m.status}…</span></div>
                   ) : m.text && (
-                    <Button variant="ghost" size="xs" className="text-muted-foreground" onClick={() => appendToNotes(m.text)}><NotebookPen />Append to notes</Button>
+                    <div className="space-y-1.5">
+                      {m.model && <UsageBadges model={m.model} u={m.usage} secs={m.secs} />}
+                      <Button variant="ghost" size="xs" className="text-muted-foreground" onClick={() => appendToNotes(m.text)}><NotebookPen />Append to notes</Button>
+                    </div>
                   )}
                 </div>
               ))}
@@ -609,7 +864,7 @@ export default function App() {
           </ScrollArea>
           <div className="border-t p-3">
             <Composer value={question} onChange={setQuestion} onSend={ask} onStop={stop} running={thinking}
-              model={model} setModel={setModel} placeholder="Ask anything…" />
+              model={model} setModel={setModel} providers={providers} placeholder="Ask anything…" />
           </div>
         </SheetContent>
       </Sheet>

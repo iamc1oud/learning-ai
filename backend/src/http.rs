@@ -2,11 +2,13 @@
 use crate::{
     domain::{Course, Patch},
     error::AppResult,
+    links::Embed,
+    llm::Provider,
     service::{CourseService, Event, Events},
 };
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     response::sse::{self, Sse},
     routing::{get, post},
 };
@@ -17,9 +19,11 @@ use tokio::sync::mpsc;
 
 pub fn router(svc: CourseService) -> Router {
     Router::new()
+        .route("/api/models", get(models))
         .route("/api/courses", get(list).post(create))
         .route("/api/courses/{id}", get(read).patch(update).delete(remove))
         .route("/api/courses/{id}/ask", post(ask))
+        .route("/api/courses/{id}/embed", get(embed))
         .with_state(svc)
 }
 
@@ -39,12 +43,26 @@ struct Ask {
     resource: Option<usize>,
 }
 
+async fn models(State(svc): State<CourseService>) -> Json<Vec<Provider>> {
+    Json(svc.providers().await)
+}
+
 async fn list(State(svc): State<CourseService>) -> AppResult<Json<Vec<Course>>> {
     svc.list().await.map(Json)
 }
 
 async fn read(State(svc): State<CourseService>, Path(id): Path<String>) -> AppResult<Json<Course>> {
     svc.get(&id).await.map(Json)
+}
+
+#[derive(Deserialize)]
+struct EmbedQuery {
+    phase: usize,
+    resource: usize,
+}
+
+async fn embed(State(svc): State<CourseService>, Path(id): Path<String>, Query(q): Query<EmbedQuery>) -> AppResult<Json<Embed>> {
+    svc.embed(&id, q.phase, q.resource).await.map(Json)
 }
 
 async fn update(State(svc): State<CourseService>, Path(id): Path<String>, Json(p): Json<Patch>) -> AppResult<Json<Course>> {
@@ -89,7 +107,7 @@ mod tests {
     use super::*;
     use crate::{
         domain::Usage,
-        links::LinkChecker,
+        links::{Embed, LinkChecker},
         llm::{Chunk, ChunkStream, Llm},
         repo::{CourseRepo, MemoryRepo},
     };
@@ -108,6 +126,10 @@ mod tests {
             let usage = Usage { input: 5, output: 7, thinking: 2, cached: 0 };
             Ok(futures::stream::iter([Chunk::Text(self.0.into()), Chunk::Usage(usage)].map(Ok)).boxed())
         }
+        fn providers(&self) -> BoxFuture<'static, Vec<Provider>> {
+            let p = Provider { id: "fake", label: "Fake", available: true, hint: None, models: vec!["fake:a".into(), "fake:b".into()] };
+            async move { vec![p] }.boxed()
+        }
     }
 
     /// URLs containing "dead" are dead.
@@ -116,6 +138,32 @@ mod tests {
         fn alive(&self, url: String) -> BoxFuture<'static, bool> {
             async move { !url.contains("dead") }.boxed()
         }
+        fn embed(&self, url: String) -> BoxFuture<'static, Embed> {
+            async move { Embed { url: format!("embed:{url}"), ok: true, pdf: false } }.boxed()
+        }
+    }
+
+    #[tokio::test]
+    async fn models_lists_providers_from_catalog() {
+        let (app, _) = app(REPLY);
+        let (status, body) = call(&app, "GET", "/api/models", "").await;
+        assert_eq!(status, 200);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v[0]["id"], "fake");
+        assert_eq!(v[0]["available"], true);
+        assert_eq!(v[0]["models"], serde_json::json!(["fake:a", "fake:b"]));
+    }
+
+    #[tokio::test]
+    async fn embed_checks_only_the_courses_own_links() {
+        let (app, _) = app(REPLY);
+        let (_, body) = call(&app, "POST", "/api/courses", r#"{"prompt":"p","model":"openai:m"}"#).await;
+        let id = events(&body).last().unwrap()["course"]["_id"].as_str().unwrap().to_owned();
+        let (s, body) = call(&app, "GET", &format!("/api/courses/{id}/embed?phase=0&resource=0"), "").await;
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!((s, v["ok"].as_bool()), (200, Some(true)));
+        assert!(v["url"].as_str().unwrap().starts_with("embed:"));
+        assert_eq!(call(&app, "GET", &format!("/api/courses/{id}/embed?phase=0&resource=9"), "").await.0, 404);
     }
 
     const REPLY: &str = r#"{"title":"T","phases":[{"title":"P","resources":[
