@@ -139,7 +139,7 @@ mod tests {
             async move { !url.contains("dead") }.boxed()
         }
         fn embed(&self, url: String) -> BoxFuture<'static, Embed> {
-            async move { Embed { url: format!("embed:{url}"), ok: true, pdf: false } }.boxed()
+            async move { Embed { url: format!("embed:{url}"), ok: true, status: 200, ..Embed::default() } }.boxed()
         }
     }
 

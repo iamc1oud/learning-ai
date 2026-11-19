@@ -9,12 +9,24 @@ pub trait LinkChecker: Send + Sync {
     fn embed(&self, url: String) -> BoxFuture<'static, Embed>;
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Default, Serialize)]
 pub struct Embed {
     pub url: String,
     pub ok: bool,
     /// Chrome's PDF viewer refuses to run inside a sandboxed iframe, so the client drops the sandbox for these.
     pub pdf: bool,
+    /// HTTP status of the page; 0 when unreachable. Lets the client tell "broken link" from "refuses framing".
+    pub status: u16,
+    /// For live HTML pages that refuse framing: the page source, for the client to show in reader view.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub html: Option<String>,
+}
+
+/// Pages larger than this are left to "open in new tab"; reader view would be slow and they're rarely articles.
+const READER_MAX_BYTES: usize = 3 << 20;
+
+fn wants_reader(ok: bool, status: u16, content_type: Option<&str>) -> bool {
+    !ok && (200..300).contains(&status) && content_type.is_some_and(|c| c.to_ascii_lowercase().contains("text/html"))
 }
 
 fn is_pdf(content_type: Option<&str>) -> bool {
@@ -36,14 +48,39 @@ fn frame_url(url: &str) -> String {
     if u.host_str() == Some("arxiv.org") && u.path().starts_with("/abs/") {
         return format!("https://arxiv.org/pdf/{}", &u.path()[5..]);
     }
-    let id = match u.host_str() {
-        Some("www.youtube.com" | "youtube.com" | "m.youtube.com") if u.path() == "/watch" => {
-            u.query_pairs().find(|(k, _)| k == "v").map(|(_, v)| v.into_owned())
-        }
-        Some("youtu.be") => u.path_segments().and_then(|mut s| s.next()).map(str::to_owned),
-        _ => None,
-    };
-    id.filter(|i| !i.is_empty()).map_or_else(|| url.to_owned(), |i| format!("https://www.youtube.com/embed/{i}"))
+    if !is_youtube_host(u.host_str()) && u.host_str() != Some("youtu.be") {
+        return url.to_owned();
+    }
+    let embed = |id: &str| format!("https://www.youtube.com/embed/{id}");
+    let mut seg = u.path_segments().into_iter().flatten().filter(|s| !s.is_empty());
+    let first = seg.next().unwrap_or_default();
+    let q = |key: &str| u.query_pairs().find(|(k, _)| k == key).map(|(_, v)| v.into_owned()).filter(|v| !v.is_empty());
+    match (u.host_str(), first) {
+        (Some("youtu.be"), id) if !id.is_empty() => embed(id),
+        (_, "watch") => q("v").map_or_else(|| url.to_owned(), |id| embed(&id)),
+        (_, "shorts" | "live" | "embed") => seg.next().map_or_else(|| url.to_owned(), embed),
+        (_, "playlist") => q("list").map_or_else(|| url.to_owned(), |l| format!("https://www.youtube.com/embed/videoseries?list={l}")),
+        _ => url.to_owned(),
+    }
+}
+
+fn is_youtube_host(h: Option<&str>) -> bool {
+    matches!(h, Some("www.youtube.com" | "youtube.com" | "m.youtube.com"))
+}
+
+/// Channel pages (`/@handle`, `/channel/…`, `/c/…`, `/user/…`) can't be framed; their uploads playlist can.
+fn is_youtube_channel(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|u| {
+        let p = u.path();
+        is_youtube_host(u.host_str()) && (p.starts_with("/@") || ["/channel/", "/c/", "/user/"].iter().any(|x| p.starts_with(x)))
+    })
+}
+
+/// A channel's uploads playlist is its id with `UC` swapped for `UU`; the id comes from the page's canonical link.
+fn channel_uploads(html: &str) -> Option<String> {
+    let at = html.find(r#"rel="canonical" href="https://www.youtube.com/channel/UC"#)?;
+    let id: String = html[at..].split("/channel/UC").nth(1)?.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
+    (!id.is_empty()).then(|| format!("https://www.youtube.com/embed/videoseries?list=UU{id}"))
 }
 
 pub struct HttpLinkChecker(reqwest::Client);
@@ -73,16 +110,27 @@ impl LinkChecker for HttpLinkChecker {
     fn embed(&self, url: String) -> BoxFuture<'static, Embed> {
         let http = self.0.clone();
         async move {
-            let url = frame_url(&url);
-            let (ok, pdf) = match http.get(&url).send().await {
-                Ok(r) => {
-                    let h = |n| r.headers().get(n).and_then(|v| v.to_str().ok());
-                    let ok = !is_dead(r.status().as_u16()) && allows_framing(h("x-frame-options"), h("content-security-policy"));
-                    (ok, is_pdf(h("content-type")))
+            let mut url = frame_url(&url);
+            if is_youtube_channel(&url) {
+                let Ok(r) = http.get(&url).send().await else { return Embed { url, ..Embed::default() } };
+                let status = r.status().as_u16();
+                match r.text().await.ok().as_deref().and_then(channel_uploads) {
+                    Some(list) => url = list,
+                    None => return Embed { url, status, ..Embed::default() },
                 }
-                Err(_) => (false, false),
+            }
+            let Ok(r) = http.get(&url).send().await else { return Embed { url, ..Embed::default() } };
+            let status = r.status().as_u16();
+            let h = |n| r.headers().get(n).and_then(|v| v.to_str().ok()).map(str::to_owned);
+            let (xfo, csp, ctype) = (h("x-frame-options"), h("content-security-policy"), h("content-type"));
+            let ok = !is_dead(status) && allows_framing(xfo.as_deref(), csp.as_deref());
+            let pdf = is_pdf(ctype.as_deref());
+            let html = if wants_reader(ok, status, ctype.as_deref()) && r.content_length().is_none_or(|n| n as usize <= READER_MAX_BYTES) {
+                r.text().await.ok().filter(|t| t.len() <= READER_MAX_BYTES)
+            } else {
+                None
             };
-            Embed { url, ok, pdf }
+            Embed { url, ok, pdf, status, html }
         }
         .boxed()
     }
@@ -94,6 +142,34 @@ mod tests {
     fn only_gone_statuses_are_dead() {
         assert!(super::is_dead(404) && super::is_dead(410));
         assert!(![200, 301, 403, 429, 500].into_iter().any(super::is_dead));
+    }
+
+    #[test]
+    fn youtube_shorts_live_playlists_become_embeds() {
+        use super::frame_url as u;
+        assert_eq!(u("https://www.youtube.com/shorts/abc123"), "https://www.youtube.com/embed/abc123");
+        assert_eq!(u("https://www.youtube.com/live/abc123?si=x"), "https://www.youtube.com/embed/abc123");
+        assert_eq!(u("https://www.youtube.com/playlist?list=PL1"), "https://www.youtube.com/embed/videoseries?list=PL1");
+        assert_eq!(u("https://www.youtube.com/watch?v=abc&list=PL1"), "https://www.youtube.com/embed/abc");
+    }
+
+    #[test]
+    fn youtube_channel_pages_resolve_to_uploads_playlist() {
+        use super::{channel_uploads as up, is_youtube_channel as ch};
+        assert!(ch("https://www.youtube.com/@Confluent/videos") && ch("https://youtube.com/channel/UCx") && ch("https://www.youtube.com/c/Foo"));
+        assert!(!ch("https://www.youtube.com/watch?v=a") && !ch("https://github.com/@x"));
+        let html = r#"<head><link rel="canonical" href="https://www.youtube.com/channel/UCmZz-Gj3caLLzEWBtbYUXaA"></head>"#;
+        assert_eq!(up(html).as_deref(), Some("https://www.youtube.com/embed/videoseries?list=UUmZz-Gj3caLLzEWBtbYUXaA"));
+        assert_eq!(up("<html>no canonical</html>"), None);
+    }
+
+    #[test]
+    fn blocked_live_html_pages_get_reader_copy() {
+        use super::wants_reader as w;
+        assert!(w(false, 200, Some("text/html; charset=utf-8")));
+        assert!(!w(true, 200, Some("text/html")), "frameable pages need no copy");
+        assert!(!w(false, 404, Some("text/html")) && !w(false, 403, Some("text/html")), "error pages are not content");
+        assert!(!w(false, 200, Some("application/pdf")) && !w(false, 200, None));
     }
 
     #[test]
