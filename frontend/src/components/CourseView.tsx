@@ -1,4 +1,5 @@
-import { MessageSquareText, Trash2 } from 'lucide-react'
+import { useState } from 'react'
+import { MessageSquareText, Pencil, Trash2 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
 import { Progress } from '@/components/ui/progress'
@@ -18,7 +19,8 @@ export function CourseView({ course, tab, setTab, jump, patch, onRemove, onTutor
     <>
       <div className="space-y-3">
         <div className="flex items-start justify-between gap-4">
-          <h1 className="text-2xl font-semibold tracking-tight md:text-3xl">{course.title}</h1>
+          <CourseTitle key={course._id} title={course.title} onRename={title => patch({ title })} />
+          <Button variant="ghost" size="icon-sm" onClick={onRemove} aria-label="Delete course"><Trash2 /></Button>
         </div>
         <p className="text-muted-foreground">{course.summary}</p>
         <UsageLine c={course} />
@@ -50,5 +52,29 @@ export function CourseView({ course, tab, setTab, jump, patch, onRemove, onTutor
         </TabsContent>
       </Tabs>
     </>
+  )
+}
+
+/** Course heading; the pencil (or double-click) turns it into an input. Enter/blur saves, Esc cancels. */
+function CourseTitle({ title, onRename }: { title: string; onRename: (t: string) => void }) {
+  const [draft, setDraft] = useState<string | null>(null)
+  const cls = 'text-2xl font-semibold tracking-tight md:text-3xl'
+  if (draft === null) return (
+    <div className="group flex min-w-0 items-start gap-1">
+      <h1 className={cls} onDoubleClick={() => setDraft(title)}>{title}</h1>
+      <Button variant="ghost" size="icon-sm" aria-label="Rename course" className="mt-1 shrink-0 text-muted-foreground opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
+        onClick={() => setDraft(title)}><Pencil /></Button>
+    </div>
+  )
+  const save = () => {
+    const t = draft.trim()
+    setDraft(null)
+    if (t && t !== title) onRename(t)
+  }
+  return (
+    <input autoFocus aria-label="Course title" maxLength={200} value={draft} onFocus={e => e.target.select()}
+      onChange={e => setDraft(e.target.value)} onBlur={save}
+      onKeyDown={e => { if (e.key === 'Enter') e.currentTarget.blur(); else if (e.key === 'Escape') setDraft(null) }}
+      className={`${cls} w-full min-w-0 rounded-md border bg-background px-2 -mx-2 outline-none focus-visible:ring-2 focus-visible:ring-ring/50`} />
   )
 }

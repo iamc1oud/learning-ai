@@ -61,7 +61,11 @@ pub struct Patch {
     pub resource: Option<usize>,
     pub done: Option<bool>,
     pub note: Option<String>,
+    /// Renames the course; must be sent on its own.
+    pub title: Option<String>,
 }
+
+pub const MAX_TITLE: usize = 200;
 
 impl Course {
     /// Parses the course JSON out of a model reply, which may wrap it in prose or ``` fences.
@@ -71,6 +75,17 @@ impl Course {
     }
 
     pub fn apply(&mut self, p: Patch) -> AppResult<()> {
+        if let Some(t) = p.title {
+            if p.phase.is_some() || p.resource.is_some() || p.done.is_some() || p.note.is_some() {
+                return Err(bad_request("title must be patched on its own"));
+            }
+            let t = t.trim();
+            if t.is_empty() || t.chars().count() > MAX_TITLE {
+                return Err(bad_request(format!("title must be 1-{MAX_TITLE} characters")));
+            }
+            self.title = t.to_owned();
+            return Ok(());
+        }
         if p.done.is_none() && p.note.is_none() {
             return Err(bad_request("nothing to update"));
         }
@@ -129,7 +144,7 @@ mod tests {
     }
 
     fn patch(phase: Option<usize>, resource: Option<usize>, done: Option<bool>, note: Option<&str>) -> Patch {
-        Patch { phase, resource, done, note: note.map(Into::into) }
+        Patch { phase, resource, done, note: note.map(Into::into), title: None }
     }
 
     #[test]
@@ -166,6 +181,20 @@ mod tests {
         assert!(matches!(c.apply(patch(Some(9), None, None, Some("x"))), Err(AppError::NotFound(_))));
         assert!(matches!(c.apply(patch(Some(0), Some(9), Some(true), None)), Err(AppError::NotFound(_))));
         assert_eq!(c, before);
+    }
+
+    #[test]
+    fn patch_renames_course() {
+        let mut c = course();
+        let title = |t: &str| Patch { title: Some(t.into()), ..Patch::default() };
+        c.apply(title("  New name  ")).unwrap();
+        assert_eq!(c.title, "New name");
+        for bad in ["   ", &"x".repeat(MAX_TITLE + 1)] {
+            assert!(matches!(c.apply(title(bad)), Err(AppError::BadRequest(_))));
+        }
+        let mixed = Patch { title: Some("t".into()), phase: Some(0), ..Patch::default() };
+        assert!(matches!(c.apply(mixed), Err(AppError::BadRequest(_))), "title can't be combined with a target");
+        assert_eq!(c.title, "New name");
     }
 
     #[test]

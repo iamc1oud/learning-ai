@@ -9,10 +9,9 @@ export type Viewing = { courseId: string; phase: number; resource: number; title
 export const tabKey = (v: Viewing) => `${v.courseId}-${v.phase}-${v.resource}`
 export const hostOf = (u: string) => { try { return new URL(u).host } catch { return u } }
 
-/** One framed page. Asks the backend whether the site allows framing (and the URL to frame) before showing it. */
 export type Embed = { url: string; ok: boolean; pdf?: boolean; status?: number; html?: string }
 
-/** Reader view for pages that refuse framing: Readability extracts the article, shown in a script-less sandbox. */
+/** Reader view for pages that refuse framing: Readability extracts the article (it drops the page's scripts). */
 export function readerDoc(html: string, url: string): string | null {
   const doc = new DOMParser().parseFromString(html, 'text/html')
   const base = doc.createElement('base'); base.href = url; doc.head.prepend(base)
@@ -27,6 +26,16 @@ table{border-collapse:collapse}td,th{border:1px solid rgba(127,127,127,.3);paddi
 </style></head><body><div class="src">Reader view · ${esc(new URL(url).host)}</div><h1>${esc(art.title ?? '')}</h1>${art.content}</body></html>`
 }
 
+/** The page's own HTML with a <base> so its relative CSS/JS/images load from the site; its scripts run. */
+function fullDoc(html: string, url: string): string {
+  const doc = new DOMParser().parseFromString(html, 'text/html')
+  const base = doc.createElement('base'); base.href = url; base.target = '_blank'; doc.head.prepend(base)
+  return '<!doctype html>' + doc.documentElement.outerHTML
+}
+
+// Scripts on, but no allow-same-origin: the copy gets an opaque origin, so it can't reach the app, its storage or cookies.
+const COPY_SANDBOX = 'allow-scripts allow-popups allow-popups-to-escape-sandbox allow-forms'
+
 /** One framed page. Asks the backend whether the site allows framing (and the URL to frame) before showing it. */
 export function Pane({ v }: { v: Viewing }) {
   const [embed, setEmbed] = useState<Embed | null>(null)
@@ -36,6 +45,8 @@ export function Pane({ v }: { v: Viewing }) {
       .then(e => setEmbed(e as Embed)).catch(() => setEmbed({ url: v.url, ok: false }))
   }, [v.courseId, v.phase, v.resource, v.url])
   const reader = useMemo(() => (embed?.html ? readerDoc(embed.html, embed.url) : null), [embed])
+  const [full, setFull] = useState(false)
+  const page = useMemo(() => (full && embed?.html ? fullDoc(embed.html, embed.url) : null), [full, embed])
   const broken = embed && !embed.ok && (embed.status === 0 || (embed.status ?? 0) >= 400)
   return (
     <div className="relative flex-1 bg-muted/30">
@@ -43,8 +54,12 @@ export function Pane({ v }: { v: Viewing }) {
       {embed?.ok && <iframe src={embed.url} title={v.title} className="size-full bg-white"
         sandbox={embed.pdf ? undefined : "allow-scripts allow-same-origin allow-popups allow-forms allow-presentation"}
         allow="fullscreen; picture-in-picture; encrypted-media" referrerPolicy="strict-origin-when-cross-origin" />}
-      {reader && <iframe srcDoc={reader} title={v.title} className="size-full bg-background" sandbox="allow-popups allow-popups-to-escape-sandbox" />}
-      {embed && !embed.ok && !reader && (
+      {embed?.html && (reader || full) && <>
+        <iframe srcDoc={page ?? reader ?? ''} title={v.title} className={cn('size-full', page ? 'bg-white' : 'bg-background')} sandbox={COPY_SANDBOX} />
+        <Button size="xs" variant="secondary" className="absolute right-3 bottom-3 shadow" aria-pressed={full}
+          onClick={() => setFull(f => !f)}>{full ? 'Reader view' : 'Full page (JS)'}</Button>
+      </>}
+      {embed && !embed.ok && !reader && !page && (
         <div className="absolute inset-0 grid place-items-center p-6 text-center">
           <div className="max-w-sm space-y-3">
             <p className="font-medium">{broken

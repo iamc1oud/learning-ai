@@ -80,7 +80,7 @@ export default function App() {
     try {
       const c = await api<Course>(`/courses/${current._id}`, 'PATCH', p)
       setCurrent(c); setCourses(cs => cs?.map(x => (x._id === c._id ? c : x)) ?? null)
-      if (p.note !== undefined) toast.success('Saved')
+      if (p.note !== undefined || p.title !== undefined) toast.success('Saved')
     } catch (e) { toast.error('Save failed', { description: String(e) }) }
   }
 
