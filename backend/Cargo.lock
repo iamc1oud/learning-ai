@@ -146,14 +146,17 @@ name = "backend"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
  "futures",
+ "http-body-util",
  "mongodb",
  "reqwest",
  "rig-core",
  "serde",
  "serde_json",
  "tokio",
+ "tower",
 ]
 
 [[package]]

@@ -19,11 +19,28 @@ Models are `provider:model-id`; edit `MODELS` in `frontend/src/App.tsx` to add m
 
 | | |
 |---|---|
-| `POST /api/courses` `{prompt, model}` | generate + link-check + save |
+| `POST /api/courses` `{prompt, model}` | SSE stream: generate + link-check + save |
 | `GET /api/courses`, `GET/DELETE /api/courses/{id}` | |
 | `PATCH /api/courses/{id}` `{phase?, resource?, done?, note?}` | no phase → course notes; phase → phase note; phase+resource → done/note |
-| `POST /api/courses/{id}/ask` `{model, question, phase?, resource?}` | tutor with your notes as context |
+| `POST /api/courses/{id}/ask` `{model, question, phase?, resource?}` | SSE stream: tutor with your notes as context |
+
+Streaming endpoints send `data:` JSON events: `status`, `text`, `reasoning`, `usage`, `error`, `done` (with the course).
 
 Generated links are checked on creation; 404/410/unreachable are flagged "link looks dead" in the UI.
+
+## Backend layout
+
+Ports-and-adapters; the service only sees traits, so it is tested without Mongo or an LLM (`cargo test`).
+
+| `backend/src/` | |
+|---|---|
+| `main.rs` | wiring |
+| `config.rs` | env: `MONGODB_URI`, `MONGODB_DB`, `BIND_ADDR` |
+| `domain.rs` | `Course` model, LLM-reply parsing, patch rules, tutor prompt |
+| `service.rs` | use cases + streamed `Event`s |
+| `http.rs` | axum routes, SSE |
+| `error.rs` | `AppError` → HTTP status |
+| `llm.rs` / `repo.rs` / `links.rs` | ports + rig / MongoDB / HTTP adapters |
+| `prompts.rs` | system prompts |
 
 `ROADMAP.md` is a hand-written sample course (LLM inference engines).
