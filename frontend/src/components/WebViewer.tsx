@@ -89,14 +89,51 @@ export function WebViewer({ tabs, active, setActive, onCloseTab, onCloseAll, ope
   const [split, setSplit] = useState(false)
   const panel = useRef<HTMLDivElement>(null)
   const tray = useRef<HTMLDivElement>(null)
-  useEffect(() => { setMin(false) }, [opened])
+  // Genie: the bottom edge pinches toward the tray first, then the whole panel funnels down into it.
+  const genie = useRef<Animation | null>(null)
+  const funnel = (reverse: boolean) => {
+    const el = panel.current
+    genie.current?.cancel(); genie.current = null
+    if (!el || matchMedia('(prefers-reduced-motion: reduce)').matches) return null
+    const r = el.getBoundingClientRect(), W = r.width, H = r.height
+    const tx = innerWidth / 2 - r.left, dy = innerHeight - 16 - r.bottom
+    // Whole panel shrinks toward the tray (so content squashes, never gets sliced) while its sides
+    // bend into S-curves that pinch to a neck at the bottom first, like a window poured into the Dock.
+    el.style.transformOrigin = `${tx}px ${H}px`
+    const ease = (x: number) => (x <= 0 ? 0 : x >= 1 ? 1 : x * x * x * (x * (6 * x - 15) + 10)), lerp = (p: number, q: number, k: number) => p + (q - p) * k
+    const f = (n: number) => n.toFixed(1)
+    const frames: Keyframe[] = Array.from({ length: 41 }, (_, i) => {
+      const t = i / 40, pinch = ease(t / 0.55), fall = ease((t - 0.15) / 0.85)
+      const neck = W * 0.12, bl = lerp(0, tx - neck, pinch), br = lerp(W, tx + neck, pinch)
+      const c1 = H * 0.45, c2 = H * 0.55
+      return {
+        clipPath: `path('M0,0 L${f(W)},0 C${f(W)},${f(c1)} ${f(br)},${f(c2)} ${f(br)},${f(H)} L${f(bl)},${f(H)} C${f(bl)},${f(c2)} 0,${f(c1)} 0,0 Z')`,
+        transform: `translateY(${f(dy * fall)}px) scale(${lerp(1, 0.18, fall).toFixed(3)}, ${(lerp(1, 0.02, fall)).toFixed(3)})`,
+        opacity: t < 0.7 ? 1 : 1 - (t - 0.7) / 0.3,
+        easing: 'linear',
+      }
+    })
+    return (genie.current = el.animate(reverse ? frames.reverse() : frames, { duration: 650, fill: 'forwards' }))
+  }
+  const minimize = () => {
+    if (min) return
+    const a = funnel(false)
+    if (a) a.onfinish = () => setMin(true); else setMin(true)
+  }
+  const restore = () => {
+    if (!min) return
+    setMin(false)
+    const a = funnel(true)
+    if (a) a.onfinish = () => { a.cancel(); genie.current = null }
+  }
+  useEffect(() => { restore() }, [opened]) // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
     if (min) return
     const outside = (e: MouseEvent) => {
       const t = e.target as Node
-      if (!panel.current?.contains(t) && !tray.current?.contains(t)) setMin(true)
+      if (!panel.current?.contains(t) && !tray.current?.contains(t)) minimize()
     }
-    const esc = (e: KeyboardEvent) => { if (e.key === 'Escape') setMin(true) }
+    const esc = (e: KeyboardEvent) => { if (e.key === 'Escape') minimize() }
     document.addEventListener('mousedown', outside); document.addEventListener('keydown', esc)
     return () => { document.removeEventListener('mousedown', outside); document.removeEventListener('keydown', esc) }
   }, [min])
@@ -127,7 +164,7 @@ export function WebViewer({ tabs, active, setActive, onCloseTab, onCloseAll, ope
         className="fixed bottom-4 left-1/2 z-40 flex max-w-[calc(100vw-2rem)] -translate-x-1/2 items-center gap-1 overflow-x-auto rounded-full border bg-popover p-1 shadow-xl animate-in fade-in-0 slide-in-from-bottom-4">
         {tabs.map(t => (
           <div key={tabKey(t)} className="flex max-w-56 shrink-0 items-center rounded-full pr-1 hover:bg-muted">
-            <button onClick={() => { setActive(tabKey(t)); setMin(false) }} aria-label={`Restore ${t.title}`} className="flex min-w-0 items-center gap-2 py-1.5 pl-3 text-sm">
+            <button onClick={() => { setActive(tabKey(t)); restore() }} aria-label={`Restore ${t.title}`} className="flex min-w-0 items-center gap-2 py-1.5 pl-3 text-sm">
               <Globe className="size-4 shrink-0 text-muted-foreground" /><span className="truncate font-medium">{t.title}</span>
             </button>
             {closeBtn(tabKey(t), t.title)}
@@ -137,9 +174,9 @@ export function WebViewer({ tabs, active, setActive, onCloseTab, onCloseAll, ope
       </div>
     )}
     <div ref={panel} role="dialog" aria-label="Viewer" aria-hidden={min}
-      className={cn('fixed inset-3 z-40 mx-auto flex flex-col overflow-hidden rounded-2xl border bg-background shadow-2xl transition-[opacity,transform,translate,width] duration-200 md:inset-y-6',
+      className={cn('fixed inset-3 z-40 mx-auto flex origin-bottom flex-col overflow-hidden rounded-2xl border bg-background shadow-2xl transition-[width] duration-200 md:inset-y-6',
         columns ? 'md:w-[calc(100vw-3rem)]' : 'md:w-[70vw]',
-        min ? 'pointer-events-none invisible translate-y-8 scale-95 opacity-0' : 'animate-in fade-in-0 zoom-in-95')}>
+        min ? 'pointer-events-none invisible' : 'animate-in fade-in-0 zoom-in-95')}>
       <div className="flex items-center gap-1 border-b px-2 py-1.5">
         <div role="tablist" className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
           {tabs.map(t => {
@@ -162,7 +199,7 @@ export function WebViewer({ tabs, active, setActive, onCloseTab, onCloseAll, ope
           </Button>
         )}
         {!columns && <Button nativeButton={false} variant="ghost" size="sm" render={<a href={cur.url} target="_blank" rel="noreferrer" />}><ExternalLink />Open in new tab</Button>}
-        <Button variant="ghost" size="icon-sm" onClick={() => setMin(true)} aria-label="Minimize viewer"><Minimize2 /></Button>
+        <Button variant="ghost" size="icon-sm" onClick={minimize} aria-label="Minimize viewer"><Minimize2 /></Button>
         <Button variant="ghost" size="icon-sm" onClick={onCloseAll} aria-label="Close viewer"><X /></Button>
       </div>
       <div className={cn('flex min-h-0 flex-1', columns && 'divide-x overflow-x-auto')}>

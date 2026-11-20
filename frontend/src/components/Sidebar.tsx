@@ -1,4 +1,5 @@
-import { Ellipsis, GraduationCap, PanelLeftClose, Plus, Trash2 } from 'lucide-react'
+import { Ellipsis, PanelLeftClose, Plus, Trash2 } from 'lucide-react'
+import { Logo } from './Logo'
 import { Button } from '@/components/ui/button'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
 import { Progress } from '@/components/ui/progress'
@@ -15,7 +16,7 @@ export function Sidebar({ courses, currentId, busy, onHome, onSelect, onRemove, 
   return (
     <div className="flex h-full flex-col gap-4 p-4">
       <div className="flex items-center gap-2 px-1 font-semibold">
-        <GraduationCap className="size-5" />Course Builder
+        <Logo />Course Builder
         <Button variant="ghost" size="icon-sm" className="ml-auto hidden text-muted-foreground md:inline-flex" onClick={onCollapse} aria-label="Collapse sidebar"><PanelLeftClose /></Button>
       </div>
       <Button onClick={onHome} disabled={busy}><Plus />New course</Button>

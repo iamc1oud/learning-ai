@@ -1,4 +1,5 @@
-import { ChevronRight, GraduationCap, Sparkles } from 'lucide-react'
+import { ChevronRight, Sparkles } from 'lucide-react'
+import { Logo } from './Logo'
 import { Button } from '@/components/ui/button'
 import type { Course } from '../lib/api'
 
@@ -15,7 +16,7 @@ export function Home({ composer, latest, onExample, onOpen }: {
   return (
     <div className="mx-auto flex min-h-[calc(100svh-8rem)] max-w-2xl flex-col justify-center gap-5">
       <h1 className="flex items-center justify-center gap-3 text-center text-2xl font-medium tracking-tight md:text-3xl">
-        <GraduationCap className="size-8" />What do you want to learn?
+        <Logo className="size-9" />What do you want to learn?
       </h1>
       {composer(EXAMPLES[0])}
       <div className="flex flex-wrap justify-center gap-2">
