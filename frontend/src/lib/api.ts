@@ -2,8 +2,8 @@
 
 export type Resource = { title: string; url: string; kind: string; why: string; done: boolean; note: string; link_ok: boolean | null }
 export type Phase = { title: string; weeks: string; goal: string; proof: string; note: string; resources: Resource[] }
-export type Course = { _id: string; prompt: string; model: string; title: string; summary: string; hours_per_week: number; notes: string; phases: Phase[]; usage?: Usage | null; gen_secs?: number }
-export type Patch = { phase?: number; resource?: number; done?: boolean; note?: string; title?: string }
+export type Course = { _id: string; prompt: string; model: string; title: string; summary: string; hours_per_week: number; notes: string; phases: Phase[]; usage?: Usage | null; gen_secs?: number; folder?: string; tags?: string[] }
+export type Patch = { phase?: number; resource?: number; done?: boolean; note?: string; title?: string; folder?: string; tags?: string[] }
 export type Focus = { phase?: number; resource?: number; label: string }
 
 export type Provider = { id: string; label: string; available: boolean; hint: string | null; models: string[] }
@@ -50,3 +50,5 @@ export const pct = ([done, total]: readonly [number, number]) => (total ? Math.r
 export const courseCount = (c: Course) => count(c.phases.flatMap(p => p.resources))
 
 export const fmt = (n: number) => n.toLocaleString()
+
+export const allTags = (cs: Course[]) => [...new Set(cs.flatMap(c => c.tags ?? []))].sort((a, b) => a.localeCompare(b))

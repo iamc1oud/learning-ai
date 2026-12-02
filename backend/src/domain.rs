@@ -52,6 +52,9 @@ pub struct Course {
     /// None for courses created before usage tracking.
     pub usage: Option<Usage>,
     pub gen_secs: f32,
+    /// Slash-separated folder path, e.g. "AI/LLMs/RAG"; empty = root.
+    pub folder: String,
+    pub tags: Vec<String>,
 }
 
 /// A learner edit. No phase → course notes; phase → phase note; phase + resource → resource done/note.
@@ -61,11 +64,55 @@ pub struct Patch {
     pub resource: Option<usize>,
     pub done: Option<bool>,
     pub note: Option<String>,
-    /// Renames the course; must be sent on its own.
+    /// Organizing fields (title, folder, tags) can be combined but not mixed with a phase/resource edit.
     pub title: Option<String>,
+    pub folder: Option<String>,
+    pub tags: Option<Vec<String>>,
 }
 
 pub const MAX_TITLE: usize = 200;
+pub const MAX_FOLDER: usize = 300;
+pub const MAX_TAG: usize = 40;
+pub const MAX_TAGS: usize = 20;
+
+/// Trims each path segment and drops empty ones: " a // b/ " → "a/b".
+pub fn clean_folder(f: &str) -> AppResult<String> {
+    let f = f.split('/').map(str::trim).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("/");
+    if f.chars().count() > MAX_FOLDER {
+        return Err(bad_request(format!("folder must be at most {MAX_FOLDER} characters")));
+    }
+    Ok(f)
+}
+
+/// "a/b/c" → ["a", "a/b", "a/b/c"]; "" → [].
+pub fn ancestors(path: &str) -> Vec<String> {
+    path.match_indices('/').map(|(i, _)| path[..i].to_owned()).chain((!path.is_empty()).then(|| path.to_owned())).collect()
+}
+
+/// If `path` is `from` or inside it, the same path re-rooted at `to`: ("a/b/c", "a/b", "x") → "x/c".
+pub fn reparent(path: &str, from: &str, to: &str) -> Option<String> {
+    let rest = path.strip_prefix(from)?;
+    (rest.is_empty() || rest.starts_with('/')).then(|| format!("{to}{rest}"))
+}
+
+/// Trims, drops empties and case-insensitive duplicates, keeps first spelling and order.
+fn clean_tags(tags: Vec<String>) -> AppResult<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    for t in tags {
+        let t = t.trim();
+        if t.is_empty() || out.iter().any(|o| o.eq_ignore_ascii_case(t)) {
+            continue;
+        }
+        if t.chars().count() > MAX_TAG {
+            return Err(bad_request(format!("tags must be at most {MAX_TAG} characters")));
+        }
+        out.push(t.to_owned());
+    }
+    if out.len() > MAX_TAGS {
+        return Err(bad_request(format!("at most {MAX_TAGS} tags")));
+    }
+    Ok(out)
+}
 
 impl Course {
     /// Parses the course JSON out of a model reply, which may wrap it in prose or ``` fences.
@@ -75,15 +122,28 @@ impl Course {
     }
 
     pub fn apply(&mut self, p: Patch) -> AppResult<()> {
-        if let Some(t) = p.title {
+        if p.title.is_some() || p.folder.is_some() || p.tags.is_some() {
             if p.phase.is_some() || p.resource.is_some() || p.done.is_some() || p.note.is_some() {
-                return Err(bad_request("title must be patched on its own"));
+                return Err(bad_request("title, folder and tags can't be combined with a note/done edit"));
             }
-            let t = t.trim();
-            if t.is_empty() || t.chars().count() > MAX_TITLE {
-                return Err(bad_request(format!("title must be 1-{MAX_TITLE} characters")));
+            // Validate everything before mutating so a bad field leaves the course untouched.
+            let title = match p.title.as_deref().map(str::trim) {
+                Some(t) if t.is_empty() || t.chars().count() > MAX_TITLE => {
+                    return Err(bad_request(format!("title must be 1-{MAX_TITLE} characters")));
+                }
+                t => t.map(str::to_owned),
+            };
+            let folder = p.folder.as_deref().map(clean_folder).transpose()?;
+            let tags = p.tags.map(clean_tags).transpose()?;
+            if let Some(t) = title {
+                self.title = t;
             }
-            self.title = t.to_owned();
+            if let Some(f) = folder {
+                self.folder = f;
+            }
+            if let Some(t) = tags {
+                self.tags = t;
+            }
             return Ok(());
         }
         if p.done.is_none() && p.note.is_none() {
@@ -144,7 +204,7 @@ mod tests {
     }
 
     fn patch(phase: Option<usize>, resource: Option<usize>, done: Option<bool>, note: Option<&str>) -> Patch {
-        Patch { phase, resource, done, note: note.map(Into::into), title: None }
+        Patch { phase, resource, done, note: note.map(Into::into), ..Patch::default() }
     }
 
     #[test]
@@ -195,6 +255,38 @@ mod tests {
         let mixed = Patch { title: Some("t".into()), phase: Some(0), ..Patch::default() };
         assert!(matches!(c.apply(mixed), Err(AppError::BadRequest(_))), "title can't be combined with a target");
         assert_eq!(c.title, "New name");
+    }
+
+    #[test]
+    fn patch_sets_folder_and_tags() {
+        let mut c = course();
+        let p = Patch { folder: Some(" AI // LLMs/ ".into()), tags: Some(vec![" rust ".into(), "Rust".into(), "".into(), "ml".into()]), ..Patch::default() };
+        c.apply(p).unwrap();
+        assert_eq!((c.folder.as_str(), c.tags.clone()), ("AI/LLMs", vec!["rust".to_string(), "ml".into()]));
+        let before = c.clone();
+        let bad = Patch { title: Some("ok".into()), tags: Some(vec!["x".repeat(MAX_TAG + 1)]), ..Patch::default() };
+        assert!(matches!(c.apply(bad), Err(AppError::BadRequest(_))));
+        let too_many = Patch { tags: Some((0..=MAX_TAGS).map(|i| i.to_string()).collect()), ..Patch::default() };
+        assert!(matches!(c.apply(too_many), Err(AppError::BadRequest(_))));
+        let mixed = Patch { folder: Some("x".into()), note: Some("n".into()), ..Patch::default() };
+        assert!(matches!(c.apply(mixed), Err(AppError::BadRequest(_))));
+        assert_eq!(c, before, "rejected patches change nothing");
+        c.apply(Patch { folder: Some("/".into()), ..Patch::default() }).unwrap();
+        assert_eq!(c.folder, "", "slash-only path moves to root");
+    }
+
+    #[test]
+    fn ancestors_lists_every_level() {
+        assert_eq!(ancestors("a/b/c"), ["a", "a/b", "a/b/c"]);
+        assert!(ancestors("").is_empty());
+    }
+
+    #[test]
+    fn reparent_only_matches_whole_segments() {
+        assert_eq!(reparent("a/b/c", "a/b", "x").as_deref(), Some("x/c"));
+        assert_eq!(reparent("a/b", "a/b", "x").as_deref(), Some("x"));
+        assert_eq!(reparent("a/bc", "a/b", "x"), None, "sibling with shared prefix untouched");
+        assert_eq!(reparent("z", "a", "x"), None);
     }
 
     #[test]

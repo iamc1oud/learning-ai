@@ -9,15 +9,17 @@ import { type Course, type Focus, type Patch, type Provider, api, isAbort, strea
 import { useElapsed, useStored } from './lib/hooks'
 import { type Jump, CourseRail } from './components/CourseRail'
 import { CourseView } from './components/CourseView'
+import { ConfirmDialog, MoveDialog, RenameFolderDialog } from './components/CourseDialogs'
 import { Composer } from './components/Composer'
 import { Home } from './components/Home'
 import { type Gen, LiveCard } from './components/LiveCard'
-import { Sidebar } from './components/Sidebar'
+import { type FolderOp, Sidebar } from './components/Sidebar'
 import { Tutor } from './components/Tutor'
 import { type Viewing, tabKey, WebViewer } from './components/WebViewer'
 
 export default function App() {
   const [courses, setCourses] = useState<Course[] | null>(null)
+  const [folders, setFolders] = useState<string[]>([])
   const [current, setCurrent] = useState<Course | null>(null)
   const [model, setModel, setModelQuiet] = useStored('model', '')
   const [providers, setProviders] = useState<Provider[]>([])
@@ -35,6 +37,7 @@ export default function App() {
 
   useEffect(() => {
     api<Course[]>('/courses').then(setCourses).catch(e => { setCourses([]); toast.error('Could not load courses', { description: String(e) }) })
+    api<string[]>('/folders').then(setFolders).catch(() => toast.error('Could not load folders'))
     api<Provider[]>('/models').then(ps => {
       setProviders(ps)
       const ok = ps.filter(p => p.available).flatMap(p => p.models)
@@ -75,17 +78,40 @@ export default function App() {
     }
   }
 
-  const patch = async (p: Patch) => {
-    if (!current) return
+  const patchCourse = async (id: string, p: Patch) => {
     try {
-      const c = await api<Course>(`/courses/${current._id}`, 'PATCH', p)
-      setCurrent(c); setCourses(cs => cs?.map(x => (x._id === c._id ? c : x)) ?? null)
-      if (p.note !== undefined || p.title !== undefined) toast.success('Saved')
+      const c = await api<Course>(`/courses/${id}`, 'PATCH', p)
+      setCurrent(cur => (cur?._id === c._id ? c : cur)); setCourses(cs => cs?.map(x => (x._id === c._id ? c : x)) ?? null)
+      if (p.folder !== undefined) api<string[]>('/folders').then(setFolders).catch(() => {})
+      if (p.note !== undefined || p.title !== undefined || p.folder !== undefined) toast.success('Saved')
     } catch (e) { toast.error('Save failed', { description: String(e) }) }
   }
+  const patch = async (p: Patch) => { if (current) await patchCourse(current._id, p) }
+  /** Saves the folder (and parents) in the DB; resolves false on failure. */
+  const createFolder = async (path: string) => {
+    try { setFolders(await api<string[]>('/folders', 'POST', { path })); return true }
+    catch (e) { toast.error('Could not create folder', { description: String(e) }); return false }
+  }
+  const [moving, setMoving] = useState<Course | null>(null)
+  const [deleting, setDeleting] = useState<Course | null>(null)
+
+  const [folderOp, setFolderOp] = useState<FolderOp | null>(null)
+  /** Folder rename/delete moves courses server-side, so reload both lists afterwards. */
+  const folderRequest = async (method: string, path: string, body?: unknown) => {
+    try {
+      setFolders(await api<string[]>(path, method, body))
+      const cs = await api<Course[]>('/courses')
+      setCourses(cs); setCurrent(cur => (cur && cs.find(x => x._id === cur._id)) ?? cur)
+    } catch (e) { toast.error('Folder update failed', { description: String(e) }) }
+  }
+  const renameFolder = (from: string, name: string) => {
+    const parent = from.split('/').slice(0, -1)
+    folderRequest('PATCH', '/folders', { from, to: [...parent, name].join('/') })
+  }
+  const deleteFolder = (path: string) => folderRequest('DELETE', `/folders?path=${encodeURIComponent(path)}`)
+  const parentName = (path: string) => path.split('/').slice(0, -1).join(' › ') || 'the top level'
 
   const remove = async (c: Course) => {
-    if (!confirm(`Delete "${c.title}"? This can't be undone.`)) return
     try { await api(`/courses/${c._id}`, 'DELETE') } catch (e) { return toast.error('Delete failed', { description: String(e) }) }
     setCourses(cs => cs?.filter(x => x._id !== c._id) ?? null); setCurrent(cur => (cur?._id === c._id ? null : cur))
     toast.success('Course deleted')
@@ -116,7 +142,7 @@ export default function App() {
       model={model} setModel={setModel} providers={providers} placeholder={placeholder} />
   )
   const sidebar = (
-    <Sidebar courses={courses} currentId={current?._id} busy={generating} onHome={goHome} onSelect={select} onRemove={remove} onCollapse={() => setSide('collapsed')} />
+    <Sidebar courses={courses} folders={folders} currentId={current?._id} busy={generating} onHome={goHome} onSelect={select} onRemove={setDeleting} onMove={setMoving} onFolder={setFolderOp} onCollapse={() => setSide('collapsed')} />
   )
   const collapsed = side === 'collapsed'
 
@@ -152,7 +178,7 @@ export default function App() {
                 <div className="sticky bottom-4 mt-auto">{composer(generating ? 'Generating your course…' : 'Describe another course…', generating)}</div>
               </div>
             ) : current ? (
-              <CourseView course={current} tab={tab} setTab={setTab} jump={jump} patch={patch} onRemove={() => remove(current)} onTutor={openTutor}
+              <CourseView course={current} courses={courses ?? []} tab={tab} setTab={setTab} jump={jump} patch={patch} onRemove={() => setDeleting(current)} onMove={() => setMoving(current)} onTutor={openTutor}
                 onView={(i, j, r) => openTab({ courseId: current._id, phase: i, resource: j, title: r.title, url: r.url })} />
             ) : (
               <Home composer={composer} latest={courses?.[0]} onExample={setPrompt} onOpen={select} />
@@ -167,6 +193,12 @@ export default function App() {
 
       {tabs.length > 0 && <WebViewer tabs={tabs} active={activeTab} setActive={setActiveTab} onCloseTab={closeTab} onCloseAll={closeAllTabs} opened={opened} />}
       {current && <Tutor open={tutorOpen} onOpenChange={setTutorOpen} course={current} focus={focus} model={model} setModel={setModel} providers={providers} onAppend={appendToNotes} />}
+      <MoveDialog course={moving} folders={folders} onCreate={createFolder} onClose={() => setMoving(null)} onMove={(c, folder) => patchCourse(c._id, { folder })} />
+      <ConfirmDialog open={!!deleting} title="Delete course?" action="Delete" onClose={() => setDeleting(null)} onConfirm={() => deleting && remove(deleting)}
+        description={`"${deleting?.title ?? ''}" and all its notes will be deleted. This can't be undone.`} />
+      <RenameFolderDialog path={folderOp?.kind === 'rename' ? folderOp.path : null} onClose={() => setFolderOp(null)} onRename={name => folderOp && renameFolder(folderOp.path, name)} />
+      <ConfirmDialog open={folderOp?.kind === 'delete'} title="Delete folder?" action="Delete folder" onClose={() => setFolderOp(null)} onConfirm={() => folderOp && deleteFolder(folderOp.path)}
+        description={folderOp && <>"{folderOp.path.split('/').at(-1)}" and its subfolders will be deleted. Courses inside are kept and moved to {parentName(folderOp.path)}.</>} />
       <Toaster richColors position="bottom-right" />
     </div>
   )

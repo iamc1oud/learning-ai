@@ -1,18 +1,18 @@
 import { useState } from 'react'
-import { MessageSquareText, Pencil, Trash2 } from 'lucide-react'
+import { Folder, MessageSquareText, Pencil, Tag, Trash2, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
 import { Progress } from '@/components/ui/progress'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
-import { type Course, type Focus, type Patch, type Resource, courseCount, pct } from '../lib/api'
+import { type Course, type Focus, type Patch, type Resource, allTags, courseCount, pct } from '../lib/api'
 import type { Jump } from './CourseRail'
 import { NoteField } from './NoteField'
 import { PhaseCard } from './PhaseCard'
 import { UsageLine } from './UsageBadges'
 
-export function CourseView({ course, tab, setTab, jump, patch, onRemove, onTutor, onView }: {
-  course: Course; tab: string; setTab: (t: string) => void; jump?: Jump
-  patch: (p: Patch) => void; onRemove: () => void; onTutor: (f: Focus | null) => void; onView: (phase: number, resource: number, r: Resource) => void
+export function CourseView({ course, courses, tab, setTab, jump, patch, onRemove, onMove, onTutor, onView }: {
+  course: Course; courses: Course[]; tab: string; setTab: (t: string) => void; jump?: Jump
+  patch: (p: Patch) => void; onRemove: () => void; onMove: () => void; onTutor: (f: Focus | null) => void; onView: (phase: number, resource: number, r: Resource) => void
 }) {
   const cc = courseCount(course)
   return (
@@ -22,6 +22,7 @@ export function CourseView({ course, tab, setTab, jump, patch, onRemove, onTutor
           <CourseTitle key={course._id} title={course.title} onRename={title => patch({ title })} />
           <Button variant="ghost" size="icon-sm" onClick={onRemove} aria-label="Delete course"><Trash2 /></Button>
         </div>
+        <Organize key={course._id} course={course} courses={courses} patch={patch} onMove={onMove} />
         <p className="text-muted-foreground">{course.summary}</p>
         <UsageLine c={course} />
       </div>
@@ -76,5 +77,37 @@ function CourseTitle({ title, onRename }: { title: string; onRename: (t: string)
       onChange={e => setDraft(e.target.value)} onBlur={save}
       onKeyDown={e => { if (e.key === 'Enter') e.currentTarget.blur(); else if (e.key === 'Escape') setDraft(null) }}
       className={`${cls} w-full min-w-0 rounded-md border bg-background px-2 -mx-2 outline-none focus-visible:ring-2 focus-visible:ring-ring/50`} />
+  )
+}
+
+/** Folder (opens the move dialog) + tags; the tag input suggests existing tags via native <datalist>. */
+function Organize({ course, courses, patch, onMove }: { course: Course; courses: Course[]; patch: (p: Patch) => void; onMove: () => void }) {
+  const [tag, setTag] = useState('')
+  const tags = course.tags ?? []
+  const addTag = () => {
+    const t = tag.trim()
+    setTag('')
+    if (t && !tags.some(x => x.toLowerCase() === t.toLowerCase())) patch({ tags: [...tags, t] })
+  }
+  const input = 'h-7 min-w-0 rounded-md border bg-background px-2 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring/50'
+  return (
+    <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-sm text-muted-foreground">
+      <Button variant="ghost" size="sm" className="-ml-2 text-muted-foreground" onClick={onMove} aria-label="Move to folder">
+        <Folder />{course.folder ? course.folder.split('/').join(' › ') : 'No folder'}
+      </Button>
+      <div className="flex flex-wrap items-center gap-1.5">
+        <Tag className="size-4 shrink-0" />
+        {tags.map(t => (
+          <span key={t} className="inline-flex items-center gap-0.5 rounded-full border py-0.5 pr-1 pl-2 text-xs text-foreground">
+            #{t}
+            <button aria-label={`Remove tag ${t}`} className="rounded-full p-0.5 hover:bg-muted" onClick={() => patch({ tags: tags.filter(x => x !== t) })}><X className="size-3" /></button>
+          </span>
+        ))}
+        <input list="tags" value={tag} placeholder="Add tag…" aria-label="Add tag" maxLength={40} className={`${input} w-28`}
+          onChange={e => setTag(e.target.value)} onBlur={addTag}
+          onKeyDown={e => { if (e.key === 'Enter' || e.key === ',') { e.preventDefault(); addTag() } else if (e.key === 'Escape') setTag('') }} />
+        <datalist id="tags">{allTags(courses).filter(t => !tags.includes(t)).map(t => <option key={t} value={t} />)}</datalist>
+      </div>
+    </div>
   )
 }

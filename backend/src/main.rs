@@ -18,9 +18,9 @@ use std::sync::Arc;
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cfg = Config::from_env()?;
-    let courses = mongodb::Client::with_uri_str(&cfg.mongo_uri).await?.database(&cfg.mongo_db).collection("courses");
+    let db = mongodb::Client::with_uri_str(&cfg.mongo_uri).await?.database(&cfg.mongo_db);
     let svc = CourseService::new(
-        Arc::new(MongoCourseRepo::new(courses)),
+        Arc::new(MongoCourseRepo::new(&db)),
         Arc::new(RigLlm),
         Arc::new(HttpLinkChecker::new()?),
     );

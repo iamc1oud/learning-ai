@@ -21,6 +21,7 @@ pub fn router(svc: CourseService) -> Router {
     Router::new()
         .route("/api/models", get(models))
         .route("/api/courses", get(list).post(create))
+        .route("/api/folders", get(folders).post(create_folder).patch(rename_folder).delete(delete_folder))
         .route("/api/courses/{id}", get(read).patch(update).delete(remove))
         .route("/api/courses/{id}/ask", post(ask))
         .route("/api/courses/{id}/embed", get(embed))
@@ -49,6 +50,33 @@ async fn models(State(svc): State<CourseService>) -> Json<Vec<Provider>> {
 
 async fn list(State(svc): State<CourseService>) -> AppResult<Json<Vec<Course>>> {
     svc.list().await.map(Json)
+}
+
+async fn folders(State(svc): State<CourseService>) -> AppResult<Json<Vec<String>>> {
+    svc.folders().await.map(Json)
+}
+
+#[derive(Deserialize)]
+struct NewFolder {
+    path: String,
+}
+
+async fn create_folder(State(svc): State<CourseService>, Json(b): Json<NewFolder>) -> AppResult<Json<Vec<String>>> {
+    svc.create_folder(&b.path).await.map(Json)
+}
+
+#[derive(Deserialize)]
+struct RenameFolder {
+    from: String,
+    to: String,
+}
+
+async fn rename_folder(State(svc): State<CourseService>, Json(b): Json<RenameFolder>) -> AppResult<Json<Vec<String>>> {
+    svc.rename_folder(&b.from, &b.to).await.map(Json)
+}
+
+async fn delete_folder(State(svc): State<CourseService>, Query(b): Query<NewFolder>) -> AppResult<Json<Vec<String>>> {
+    svc.delete_folder(&b.path).await.map(Json)
 }
 
 async fn read(State(svc): State<CourseService>, Path(id): Path<String>) -> AppResult<Json<Course>> {
@@ -230,6 +258,24 @@ mod tests {
         let (s, body) = call(&app, "POST", &format!("{url}/ask"), r#"{"model":"a:b","question":"q","phase":0}"#).await;
         let types: Vec<_> = events(&body).iter().map(|e| e["type"].as_str().unwrap().to_owned()).collect();
         assert_eq!((s, types), (200, vec!["status".into(), "text".into(), "usage".into(), "done".to_string()]));
+
+        let (s, body) = call(&app, "POST", "/api/folders", r#"{"path":" AI / LLMs "}"#).await;
+        assert_eq!((s, body.as_str()), (200, r#"["AI","AI/LLMs"]"#));
+        assert_eq!(call(&app, "POST", "/api/folders", r#"{"path":" / "}"#).await.0, 400);
+        call(&app, "PATCH", &url, r#"{"folder":"Rust/Async"}"#).await;
+        call(&app, "PATCH", &url, r#"{"folder":""}"#).await;
+        let (_, body) = call(&app, "GET", "/api/folders", "").await;
+        assert_eq!(body, r#"["AI","AI/LLMs","Rust","Rust/Async"]"#, "empty folders persist after their course moves out");
+
+        call(&app, "PATCH", &url, r#"{"folder":"AI/LLMs"}"#).await;
+        assert_eq!(call(&app, "PATCH", "/api/folders", r#"{"from":"AI","to":"AI/sub"}"#).await.0, 400);
+        let (_, body) = call(&app, "PATCH", "/api/folders", r#"{"from":"AI","to":"ML"}"#).await;
+        assert_eq!(body, r#"["ML","ML/LLMs","Rust","Rust/Async"]"#);
+        let folder = |body: String| serde_json::from_str::<Course>(&body).unwrap().folder;
+        assert_eq!(folder(call(&app, "GET", &url, "").await.1), "ML/LLMs", "course follows its folder");
+        let (_, body) = call(&app, "DELETE", "/api/folders?path=ML/LLMs", "").await;
+        assert_eq!(body, r#"["ML","Rust","Rust/Async"]"#);
+        assert_eq!(folder(call(&app, "GET", &url, "").await.1), "ML", "course moved up to parent, not deleted");
 
         assert_eq!(call(&app, "DELETE", &url, "").await.0, 200);
         assert_eq!(call(&app, "GET", &url, "").await.0, 404);

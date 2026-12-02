@@ -1,6 +1,7 @@
 //! Use cases: generate a course, answer a tutor question, read and edit courses.
 use crate::{
-    domain::{Course, Patch, Usage},
+    domain::{Course, Patch, Usage, ancestors, clean_folder, reparent},
+    error::bad_request,
     error::{AppError, AppResult},
     links::{Embed, LinkChecker},
     llm::{Chunk, ChunkStream, Llm, Provider},
@@ -10,7 +11,7 @@ use crate::{
 use futures::{StreamExt, stream};
 use mongodb::bson::oid::ObjectId;
 use serde::Serialize;
-use std::{sync::Arc, time::Instant};
+use std::{collections::BTreeSet, sync::Arc, time::Instant};
 use tokio::sync::mpsc;
 
 /// Progress events streamed to the client while a generation runs.
@@ -59,9 +60,70 @@ impl CourseService {
 
     pub async fn update(&self, id: &str, patch: Patch) -> AppResult<Course> {
         let mut course = self.get(id).await?;
+        let moved = patch.folder.is_some();
         course.apply(patch)?;
         self.repo.save(&course).await?;
+        if moved {
+            // Save the destination so the folder survives its last course moving out.
+            self.repo.add_folders(&ancestors(&course.folder)).await?;
+        }
         Ok(course)
+    }
+
+    /// Saved folders plus any only referenced by a course, with all ancestors, sorted.
+    pub async fn folders(&self) -> AppResult<Vec<String>> {
+        let mut all: BTreeSet<String> = self.repo.folders().await?.into_iter().collect();
+        for c in self.repo.list().await? {
+            all.extend(ancestors(&c.folder));
+        }
+        Ok(all.into_iter().collect())
+    }
+
+    /// Creates the folder (and its parents); returns the full folder list.
+    pub async fn create_folder(&self, path: &str) -> AppResult<Vec<String>> {
+        let path = required_folder(path)?;
+        self.repo.add_folders(&ancestors(&path)).await?;
+        self.folders().await
+    }
+
+    /// Renames/moves a folder with its subfolders and courses. Merges into `to` if it already exists.
+    pub async fn rename_folder(&self, from: &str, to: &str) -> AppResult<Vec<String>> {
+        let (from, to) = (required_folder(from)?, required_folder(to)?);
+        if from == to {
+            return self.folders().await;
+        }
+        if reparent(&to, &from, "").is_some() {
+            return Err(bad_request("can't move a folder into itself"));
+        }
+        let saved = self.repo.folders().await?;
+        let old: Vec<String> = saved.iter().filter(|f| reparent(f, &from, "").is_some()).cloned().collect();
+        let mut new: Vec<String> = old.iter().filter_map(|f| reparent(f, &from, &to)).collect();
+        new.extend(ancestors(&to));
+        self.repo.add_folders(&new).await?;
+        self.repo.remove_folders(&old).await?;
+        // ponytail: one save per course, fine for a personal library; bulk update_many if it grows large.
+        for mut c in self.repo.list().await? {
+            if let Some(f) = reparent(&c.folder, &from, &to) {
+                c.folder = f;
+                self.repo.save(&c).await?;
+            }
+        }
+        self.folders().await
+    }
+
+    /// Deletes a folder and its subfolders. Courses inside are kept and moved up to the deleted folder's parent.
+    pub async fn delete_folder(&self, path: &str) -> AppResult<Vec<String>> {
+        let path = required_folder(path)?;
+        let parent = path.rsplit_once('/').map_or("", |(p, _)| p);
+        for mut c in self.repo.list().await? {
+            if reparent(&c.folder, &path, "").is_some() {
+                c.folder = parent.to_owned();
+                self.repo.save(&c).await?;
+            }
+        }
+        let gone: Vec<String> = self.repo.folders().await?.into_iter().filter(|f| reparent(f, &path, "").is_some()).collect();
+        self.repo.remove_folders(&gone).await?;
+        self.folders().await
     }
 
     /// Embeddability of one of the course's own links (never an arbitrary URL, so no open proxy).
@@ -127,6 +189,14 @@ impl CourseService {
 }
 
 use futures::FutureExt;
+
+fn required_folder(path: &str) -> AppResult<String> {
+    let path = clean_folder(path)?;
+    if path.is_empty() {
+        return Err(bad_request("folder name required"));
+    }
+    Ok(path)
+}
 
 async fn status(tx: &Events, text: impl Into<String>) -> anyhow::Result<()> {
     Ok(tx.send(Event::Status { text: text.into() }).await?)
